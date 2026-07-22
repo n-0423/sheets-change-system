@@ -1,0 +1,338 @@
+<script>
+window.onerror = function(msg, url, line) {
+  alert("【エラー】" + msg + "\n【場所】" + line + "行目");
+  return false;
+};
+var totalSeats=35;
+var nameMapping={};
+var assignedNumbers=new Set();
+var emptySeatIndexes=[];
+var frontSeatIndexes=[];
+var frontStudentsSet=new Set();
+var seatGenderMap=[];
+var fixedMapping={};
+var isManageMode=false;
+var ngPairs=[];
+
+/* 画像通りの正確な班分けデータ */
+var seatGroupMap = {
+  0:1,  1:1,  6:1,  7:1, 12:1, 13:1, 18:1,
+  24:2, 25:2, 30:2, 31:2, 32:2, 19:2, 26:2,
+  2:3,  3:3,  8:3,  9:3, 14:3, 15:3, 20:3,
+  4:4,  5:4, 10:4, 11:4, 16:4, 17:4, 23:4,
+  21:5, 22:5, 27:5, 28:5, 29:5, 33:5, 34:5
+};
+/* 名簿CSVファイルを確実に解析する処理 */
+function parseCsvText(text){
+  nameMapping={};
+  var csvLines=text.split(/\r?\n/);
+  for(var j=1; j<csvLines.length; j++){
+    var line=csvLines[j];
+    if(!line)continue;
+    var cols=line.split(",").map(function(c){
+      return c.replace(/["']/g,"").trim();
+    });
+    if(cols.length >= 2){
+      // 学校の古いブラウザでも100%動く確実な指定方法
+      var num=parseInt(cols[0]);
+      if(!isNaN(num)){
+        nameMapping[num]={
+          name:cols[1],
+          gender:cols[2] || "不明"
+        };
+      }
+    }
+  }
+}
+
+/* 周囲の隣接席を取得する */
+function getAdjacentSeatIndexes(idx){
+  var adjacent=[];
+  var row=Math.floor(idx/6),col=idx%6;
+  if(col>0)adjacent.push(idx-1);
+  if(col<5)adjacent.push(idx+1);
+  if(row>0)adjacent.push(idx-6);
+  if(idx+6<35)adjacent.push(idx+6);
+  return adjacent;
+}
+/* 隣NG ＋ 同じ班NG を同時にチェックする処理 */
+function isNgSeat(seatIdx,studentNum){
+  var adjIdxs=getAdjacentSeatIndexes(seatIdx);
+  var currentGroup=seatGroupMap[seatIdx];
+  var sameGroupIdxs=[];
+  for(var sIdx in seatGroupMap){
+    var idx=parseInt(sIdx);
+    if(seatGroupMap[idx]===currentGroup&&idx !== seatIdx){
+      sameGroupIdxs.push(idx);
+    }
+  }
+  var checkIdxs=adjIdxs.concat(sameGroupIdxs);
+  for(var i=0;i<checkIdxs.length;i++){
+    var aIdx=checkIdxs[i];
+    var seatEl=document.getElementById("seat-"+aIdx);
+    if(seatEl){
+      for(var j=0;j<ngPairs.length;j++){
+        var pair=ngPairs[j];
+        var p1=pair;
+        var p2=pair;
+        if(p1===studentNum && seatEl.innerHTML.includes("<b>"+p1+"番</b>"))return true;
+        if(p2===studentNum && seatEl.innerHTML.includes("<b>"+p2+"番</b>"))return true;
+      }
+    }
+  }
+  return false;
+}
+
+/* トップ画面の「次へ進む」ボタン処理 */
+function loadCsvAndGo(){
+  var fileInput=document.getElementById("csvFile");
+  if(!fileInput.files || fileInput.files.length===0){alert("CSVファイルを選択してください");return}
+  var reader=new FileReader();
+  reader.onload=function(e){
+    parseCsvText(e.target.result);
+    if(Object.keys(nameMapping).length===0){alert("CSVを解析できませんでした。");return}
+    showConfigArea();
+  };
+  reader.readAsText(fileInput.files,"UTF-8");
+}
+/* 男女固定の初期設定画面を表示する */
+function showConfigArea(){
+  seatGenderMap=new Array(36).fill(0);
+  fixedMapping={};
+  var configGrid=document.getElementById("configGrid");
+  configGrid.innerHTML="";
+  for(let i=0;i<36;i++){
+    let box=document.createElement("div");
+    if(i===35){
+      box.className="seat hidden-blank";
+    }else{
+      box.className="seat clickable bg-any";
+      box.id="config-seat-"+i;
+      box.innerHTML="席 "+(i+1)+'<br><span class="label" style="font-size:10px;">フリー</span>';
+      box.onclick=function(){
+        seatGenderMap[i]=(seatGenderMap[i]+1)%3;
+        if(seatGenderMap[i]===1){box.className="seat clickable bg-male";box.querySelector(".label").innerText="男子固定"}
+        else if(seatGenderMap[i]===2){box.className="seat clickable bg-female";box.querySelector(".label").innerText="女子固定"}
+        else{box.className="seat clickable bg-any";box.querySelector(".label").innerText="フリー"}
+      };
+    }
+    configGrid.appendChild(box);
+  }
+  document.getElementById("setupArea").style.display="none";
+  document.getElementById("configArea").style.display="block";
+}
+
+/* 強制指定の登録 */
+function addFixed(){
+  var st=parseInt(document.getElementById("fixSt").value),se=parseInt(document.getElementById("fixSe").value);
+  if(isNaN(st)||isNaN(se)||!(st in nameMapping)||se<1||se>35)return;
+  fixedMapping[st]=se-1;
+  document.getElementById("fixLog").innerText+=st+"番➔席"+se+" ";
+  document.getElementById("fixSt").value="";
+  document.getElementById("fixSe").value="";
+}
+
+/* 席替え盤面を生成する */
+function startSeatingChart(){
+  frontStudentsSet.clear();
+  var frontInput=document.getElementById("frontStudentsInput").value.trim();
+  if(frontInput)frontInput.split(",").forEach(function(s){var num=parseInt(s.trim());if(!isNaN(num))frontStudentsSet.add(num)});
+  ngPairs=[];
+  var ngInput=document.getElementById("ngPairsInput").value.trim();
+  if(ngInput)ngInput.split(",").forEach(function(p){
+    var parts=p.split("-");
+    if(parts.length===2){
+      var n1=parseInt(parts.trim()),n2=parseInt(parts.trim());
+      if(!isNaN(n1)&&!isNaN(n2))ngPairs.push([n1,n2])
+    }
+  });
+  emptySeatIndexes=[];frontSeatIndexes=[];assignedNumbers.clear();isManageMode=false;
+  var chart=document.getElementById("seatingChart");
+  chart.innerHTML="";
+  document.getElementById("blackboard").style.display="block";
+  for(var i=0;i<36;i++){
+    if(i===35){
+      var blank=document.createElement("div");
+      blank.className="seat hidden-blank";chart.appendChild(blank);continue;
+    }
+    emptySeatIndexes.push(i);
+    if(i<6)frontSeatIndexes.push(i);
+    var seat=document.createElement("div");
+    seat.className="seat";seat.id="seat-"+i;seat.innerHTML="席 "+(i+1)+"<br>-";
+    (function(seatIndex){seat.onclick=function(){if(isManageMode)editSeatManually(seatIndex)}})(i);
+    chart.appendChild(seat)
+  }
+  document.getElementById("configArea").style.display="none";
+  document.getElementById("inputArea").style.display="block";
+  document.getElementById("studentId").focus();
+}
+
+/* 席をクリックして手動編集する */
+function editSeatManually(seatIndex){
+  var targetSeat=document.getElementById("seat-"+seatIndex);
+  var inputStr=prompt("席 "+(seatIndex+1)+" 番に配置する出席番号を入力してください: ");
+  if(inputStr===null)return;
+  inputStr=inputStr.trim();var previousNum=null;
+  assignedNumbers.forEach(function(num){if(targetSeat&&targetSeat.innerHTML.includes("<b>"+num+"番</b>")){previousNum=num}});
+  if(inputStr===""){
+    if(previousNum!==null)assignedNumbers.delete(previousNum);
+    if(!emptySeatIndexes.includes(seatIndex))emptySeatIndexes.push(seatIndex);
+    if(seatIndex<6&&!frontSeatIndexes.includes(seatIndex))frontSeatIndexes.push(seatIndex);
+    targetSeat.className="seat editable-mode";targetSeat.innerHTML="席 "+(seatIndex+1)+"<br>-";return;
+  }
+  var num=parseInt(inputStr);
+  if(isNaN(num)||!(num in nameMapping)){alert("エラー: 登録されていない出席番号です。");return}
+  if(assignedNumbers.has(num)&&num!==previousNum){alert("エラー: すでに配置されています。");return}
+  var student=nameMapping[num],isMale=(student.gender==="男"||student.gender.includes("男")),targetGenderType=isMale?1:2;
+  if(seatGenderMap[seatIndex]!==0&&seatGenderMap[seatIndex]!==targetGenderType){alert("エラー: 男女固定ルールに違反しています。");return}
+  if(previousNum!==null)assignedNumbers.delete(previousNum);
+  assignedNumbers.add(num);
+  var idxInEmpty=emptySeatIndexes.indexOf(seatIndex);
+  if(idxInEmpty!==-1)emptySeatIndexes.splice(idxInEmpty,1);
+  var idxInFront=frontSeatIndexes.indexOf(seatIndex);
+  if(idxInFront!==-1)frontSeatIndexes.splice(idxInFront,1);
+  targetSeat.className="seat occupied editable-mode";
+  if(isMale)targetSeat.classList.add("bg-male");else targetSeat.classList.add("bg-female");
+  targetSeat.innerHTML="席 "+(seatIndex+1)+"<br><b>"+num+"番</b><br>"+student.name;
+}
+/* 出席番号の入力決定処理 */
+function handleInput(){
+  var inputEl=document.getElementById("studentId"),statusEl=document.getElementById("statusMessage"),val=inputEl.value.trim(),lowerVal=val.toLowerCase();
+  statusEl.innerText="";
+  if(lowerVal==="plussetting"){document.getElementById("secretArea").style.display="block";inputEl.value="";return}
+  if(lowerVal==="close"){document.getElementById("secretArea").style.display="none";inputEl.value="";return}
+  if(lowerVal==="edit"){
+    isManageMode=true;document.getElementById("modeStatus").style.display="inline";
+    for(var i=0; i<35; i++){var s=document.getElementById("seat-"+i);if(s)s.classList.add("editable-mode")}
+    statusEl.innerText="手動書き換えモードを開始しました。";inputEl.value="";return;
+  }
+  if(lowerVal==="end"){
+    isManageMode=false;document.getElementById("modeStatus").style.display="none";
+    for(var i=0; i<35; i++){var s=document.getElementById("seat-"+i);if(s)s.classList.remove("editable-mode")}
+    statusEl.innerText="書き換えモードを終了しました。";inputEl.value="";return;
+  }
+  if(isManageMode){alert("手動書き換えモード中です。終了するには 'end' と入力してください。");inputEl.value="";return}
+  var num=parseInt(val);
+  if(isNaN(num)||!(num in nameMapping)||assignedNumbers.has(num)||emptySeatIndexes.length===0){inputEl.value="";return}
+  var student=nameMapping[num],isMale=(student.gender==="男"||student.gender.includes("男")),targetGenderType=isMale?1:2,chosenSeatIndex=-1;
+  if(num in fixedMapping){
+    let targetIdx=fixedMapping[num];
+    if(emptySeatIndexes.includes(targetIdx)){
+      if(seatGenderMap[targetIdx]===0||seatGenderMap[targetIdx]===targetGenderType){chosenSeatIndex=targetIdx}
+      else{alert("エラー: 強制指定席が性別と一致しません。");inputEl.value="";return}
+    }
+  }
+  if(chosenSeatIndex===-1&&frontStudentsSet.has(num)&&frontSeatIndexes.length>0){
+    let matches=frontSeatIndexes.filter(function(idx){return seatGenderMap[idx]===targetGenderType&&!isNgSeat(idx,num)});
+    if(matches.length===0)matches=frontSeatIndexes.filter(function(idx){return seatGenderMap[idx]===0&&!isNgSeat(idx,num)});
+    if(matches.length>0)chosenSeatIndex=matches[Math.floor(Math.random()*matches.length)]
+  }
+  if(chosenSeatIndex===-1){
+    let matches=emptySeatIndexes.filter(function(idx){return idx>=6&&seatGenderMap[idx]===targetGenderType&&!isNgSeat(idx,num)});
+    if(matches.length===0)matches=emptySeatIndexes.filter(function(idx){return idx>=6&&seatGenderMap[idx]===0&&!isNgSeat(idx,num)});
+    if(matches.length===0)matches=emptySeatIndexes.filter(function(idx){return seatGenderMap[idx]===targetGenderType&&!isNgSeat(idx,num)});
+    if(matches.length===0)matches=emptySeatIndexes.filter(function(idx){return seatGenderMap[idx]===0&&!isNgSeat(idx,num)});
+    if(matches.length>0)chosenSeatIndex=matches[Math.floor(Math.random()*matches.length)]
+  }
+  if(chosenSeatIndex===-1){alert("エラー: 条件を満たす空き座席がありません。");inputEl.value="";return}
+  if(chosenSeatIndex!==-1){
+    let idxInEmpty=emptySeatIndexes.indexOf(chosenSeatIndex);
+    if(idxInEmpty!==-1)emptySeatIndexes.splice(idxInEmpty,1);
+    let idxInFront=frontSeatIndexes.indexOf(chosenSeatIndex);
+    if(idxInFront!==-1)frontSeatIndexes.splice(idxInFront,1);
+    var targetSeat=document.getElementById("seat-"+chosenSeatIndex);
+    if(targetSeat){
+      targetSeat.className="seat occupied";
+      if(isMale)targetSeat.classList.add("bg-male");else targetSeat.classList.add("bg-female");
+      targetSeat.innerHTML="席 "+(chosenSeatIndex+1)+"<br><b>"+num+"番</b><br>"+student.name;
+      assignedNumbers.add(num);statusEl.innerText=num+"番 決定！";
+    }
+  }
+  inputEl.value="";inputEl.focus();
+}
+
+/* 席替え結果をCSVダウンロード保存する */
+function downloadSeatingChart(){
+  var frontStr=document.getElementById("frontStudentsInput").value.trim();
+  var ngStr=document.getElementById("ngPairsInput").value.trim();
+  var csvContent="META_CONFIG,FRONT:"+frontStr+",NG:"+ngStr+"\n座席番号,出席番号,名前,性別,座席設定\n";
+  for(var i=0; i<35; i++){
+    var seatEl=document.getElementById("seat-"+i),num="",name="",gender="不明",type="フリー";
+    if(seatGenderMap[i]===1)type="男子固定";if(seatGenderMap[i]===2)type="女子固定";
+    if(seatEl){
+      assignedNumbers.forEach(function(n){if(seatEl.innerHTML.includes("<b>"+n+"番</b>")){num=n;if(nameMapping[n]){name=nameMapping[n].name;gender=nameMapping[n].gender}}});
+      csvContent+=(i+1)+","+num+","+name+","+gender+","+type+"\n"
+    }
+  }
+  var blob=new Blob([csvContent],{type:"text/csv;charset=Shift_JIS;"}),link=document.createElement("a");
+  link.href=URL.createObjectURL(blob);link.setAttribute("download","result_seating_chart.csv");
+  document.body.appendChild(link);link.click();document.body.removeChild(link);
+}
+
+/* 以前の結果ファイルから復元する前処理 */
+function startRestoreProcess(input){
+  if(input.files.length===0)return;
+  var mainFileInput=document.getElementById("csvFile");
+  if(mainFileInput.files.length===0){alert("先に名簿CSVファイルを選択してください。");input.value="";return}
+  var mainReader=new FileReader();
+  mainReader.onload=function(e){parseCsvText(e.target.result);executeRestore(input.files)};
+  mainReader.readAsText(mainFileInput.files,"UTF-8");
+}
+
+/* 保存データからの完全復元処理 */
+function executeRestore(file){
+  var restoreReader=new FileReader();
+  restoreReader.onload=function(e){
+    var lines=e.target.result.split(/\r?\n/);
+    if(lines.length<=2)return;
+    var firstLine = lines;
+    var metaLine=firstLine.split(",");
+    var fVal="",nVal="";
+    if(metaLine==="META_CONFIG"){
+      var rFront = metaLine;
+      var rNg = metaLine;
+      if(rFront)fVal=rFront.replace("FRONT:","");
+      if(rNg)nVal=rNg.replace("NG:","");
+    }
+    document.getElementById("frontStudentsInput").value=fVal;
+    document.getElementById("ngPairsInput").value=nVal;
+    frontStudentsSet.clear();
+    if(fVal)fVal.split(",").forEach(function(s){var num=parseInt(s.trim());if(!isNaN(num))frontStudentsSet.add(num)});
+    ngPairs=[];
+    if(nVal)nVal.split(",").forEach(function(p){
+      var parts=p.split("-");
+      if(parts.length===2){var n1=parseInt(parts.trim()),n2=parseInt(parts.trim());if(!isNaN(n1)&&!isNaN(n2))ngPairs.push([n1,n2])}
+    });
+    seatGenderMap=new Array(36).fill(0);assignedNumbers.clear();emptySeatIndexes=[];frontSeatIndexes=[];
+    document.getElementById("setupArea").style.display="none";document.getElementById("inputArea").style.display="block";
+    document.getElementById("blackboard").style.display="block";
+    var chart=document.getElementById("seatingChart");chart.innerHTML="";
+    for(var i=0; i<36; i++){
+      if(i===35){var blank=document.createElement("div");blank.className="seat hidden-blank";chart.appendChild(blank);continue}
+      var cols=lines[i+2].split(",");
+      if(cols.length >= 5){
+        var seatNum=parseInt(cols)-1,stNum=parseInt(cols);
+        var seatType=cols;
+        if(seatType.includes("男子"))seatGenderMap[seatNum]=1;if(seatType.includes("女子"))seatGenderMap[seatNum]=2;
+        var seat=document.createElement("div");seat.className="seat";seat.id="seat-"+seatNum;
+        if(!isNaN(stNum)&&stNum in nameMapping){
+          var student=nameMapping[stNum];assignedNumbers.add(stNum);seat.className="seat occupied";
+          if(student.gender.includes("男"))seat.classList.add("bg-male");else seat.classList.add("bg-female");
+          seat.innerHTML="席 "+(seatNum+1)+"<br><b>"+stNum+"番</b><br>"+student.name
+        }else{
+          seat.innerHTML="席 "+(seatNum+1)+"<br>-";emptySeatIndexes.push(seatNum);if(seatNum<6)frontSeatIndexes.push(seatNum)
+        }
+        (function(sIdx){seat.onclick=function(){if(isManageMode)editSeatManually(sIdx)}})(seatNum);chart.appendChild(seat);
+      }
+    }
+    alert("名簿と完全に同期し、前回の結果を復元しました！")
+  };
+// 復元ではなく、名簿読み込み側のコードも同様に直します
+// まずは326行目を以下に書き換え
+var encoding = "Shift_JIS";
+if(typeof TextDecoder !== "undefined") encoding = "Shift_JIS";
+restoreReader.readAsText(file, encoding);
+}
+</script>
+</body>
+</html>
